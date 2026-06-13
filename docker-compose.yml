@@ -1,0 +1,181 @@
+# ─────────────────────────────────────────────
+# Airflow — configuración común reutilizable
+# ─────────────────────────────────────────────
+x-airflow-common:
+  &airflow-common
+  build:
+    context: .
+    dockerfile: Dockerfile.airflow
+  environment:
+    &airflow-common-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres/${POSTGRES_DB}
+    AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY}
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: 'true'
+    AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
+    AIRFLOW__API__AUTH_BACKENDS: 'airflow.api.auth.backend.basic_auth'
+    # Conexión MinIO disponible para todos los DAGs
+    AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER}
+    AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD}
+    MINIO_ENDPOINT: "http://minio:9000"
+    MINIO_BUCKET_BRONZE: "finflow-bronze"
+    MINIO_BUCKET_SILVER: "finflow-silver"
+    MINIO_BUCKET_GOLD: "finflow-gold"
+    FRED_API_KEY: ${FRED_API_KEY}
+  volumes:
+    - ./dags:/opt/airflow/dags
+    - ./logs:/opt/airflow/logs
+    - ./plugins:/opt/airflow/plugins
+    - ./data:/opt/airflow/data
+  user: "${AIRFLOW_UID:-50000}:0"
+  depends_on:
+    &airflow-common-depends-on
+    postgres:
+      condition: service_healthy
+
+services:
+
+# ─────────────────────────────────────────────
+  # PostgreSQL 16 — Base de datos
+  # Uso dual: metadata de Airflow + resultados analíticos FinFlow
+  # ─────────────────────────────────────────────
+  postgres:
+    image: postgres:16
+    container_name: finflow-postgres
+    restart: unless-stopped
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./scripts/init_db.sql:/docker-entrypoint-initdb.d/init_db.sql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "${POSTGRES_USER}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+
+
+    
+  # ─────────────────────────────────────────────
+  # MinIO — Object Storage (S3 local)
+  # Equivalente a Azure Data Lake / AWS S3
+  # ─────────────────────────────────────────────
+  minio:
+    image: minio/minio:latest
+    container_name: finflow-minio
+    restart: unless-stopped
+    ports:
+      - "9000:9000"   # API S3 — aquí conectan Airflow, PySpark, dbt
+      - "9001:9001"   # Console web — http://localhost:9001
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+    volumes:
+      - minio_data:/data
+    command: server /data --console-address ":9001"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+
+  # ─────────────────────────────────────────────
+  # MinIO Init — crea buckets automáticamente
+  # Se ejecuta una sola vez y termina (no es un servicio permanente)
+  # ─────────────────────────────────────────────
+  minio-init:
+    image: minio/mc:latest
+    container_name: finflow-minio-init
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+      MINIO_BUCKET: ${MINIO_BUCKET}
+    entrypoint: >
+      /bin/sh -c "
+        echo '>>> Esperando MinIO...' &&
+        mc alias set local http://minio:9000 $${MINIO_ROOT_USER} $${MINIO_ROOT_PASSWORD} &&
+        echo '>>> Alias configurado' &&
+        mc mb --ignore-existing local/$${MINIO_BUCKET} &&
+        echo '>>> Bucket $${MINIO_BUCKET} listo' &&
+        mc mb --ignore-existing local/finflow-silver &&
+        echo '>>> Bucket finflow-silver listo' &&
+        mc mb --ignore-existing local/finflow-gold &&
+        echo '>>> Bucket finflow-gold listo' &&
+        echo '>>> Init completo'
+      "
+  
+
+  # ─────────────────────────────────────────────
+  # Airflow Init — migra DB y crea usuario admin
+  # Se ejecuta una sola vez
+  # ─────────────────────────────────────────────
+  airflow-init:
+    <<: *airflow-common
+    container_name: finflow-airflow-init
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        mkdir -p /sources/logs /sources/dags /sources/plugins /sources/data
+        chown -R "${AIRFLOW_UID}:0" /sources/{logs,dags,plugins,data}
+        exec /entrypoint airflow version
+    environment:
+      <<: *airflow-common-env
+      _AIRFLOW_DB_MIGRATE: 'true'
+      _AIRFLOW_WWW_USER_CREATE: 'true'
+      _AIRFLOW_WWW_USER_USERNAME: admin
+      _AIRFLOW_WWW_USER_PASSWORD: admin
+    user: "0:0"
+    volumes:
+      - .:/sources
+
+  # ─────────────────────────────────────────────
+  # Airflow Webserver — UI en localhost:8080
+  # ─────────────────────────────────────────────
+  airflow-webserver:
+    <<: *airflow-common
+    container_name: finflow-airflow-webserver
+    command: webserver
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    restart: unless-stopped
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  # ─────────────────────────────────────────────
+  # Airflow Scheduler — ejecuta los DAGs
+  # ─────────────────────────────────────────────
+  airflow-scheduler:
+    <<: *airflow-common
+    container_name: finflow-airflow-scheduler
+    command: scheduler
+    restart: unless-stopped
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+volumes:
+  minio_data:
+    driver: local
+  postgres_data:
+    driver: local
+
+
